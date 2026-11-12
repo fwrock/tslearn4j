@@ -17,6 +17,14 @@ public final class NativeLinearAlgebra {
         return result;
     }
 
+    /** Accumulate X^T X into a bounded covariance matrix without a temporary Gram array. */
+    public static void addGram(double[] x, int rows, int columns, double[] covariance) {
+        if(rows<1 || columns<1 || x.length!=Math.multiplyExact(rows,columns) || covariance.length!=Math.multiplyExact(columns,columns))
+            throw new IllegalArgumentException("Invalid covariance batch shape");
+        cblas_dgemm(CblasRowMajor,CblasTrans,CblasNoTrans,columns,columns,rows,
+                1.0,x,columns,x,columns,1.0,covariance,columns);
+    }
+
     /** Largest eigenvectors first, each returned as a row. The input is preserved. */
     public static double[][] leadingEigenvectors(double[] symmetric, int size, int count) {
         return eigenSystem(symmetric, size, count).vectors();

@@ -11,6 +11,7 @@ import org.tslearn.preprocessing.TimeSeriesScalerMeanVariance;
 import org.tslearn.utils.EmptyClusterException;
 import org.tslearn.utils.MatrixUtils;
 import org.tslearn.utils.NativeLinearAlgebra;
+import org.tslearn.utils.ParallelRows;
 
 /**
  * KShape clustering for time series.
@@ -27,6 +28,7 @@ public class KShape {
     
     // Parameters
     private final int nClusters;
+    private final int parallelism;
     private final int maxIter;
     private final double tol;
     private final int nInit;
@@ -44,6 +46,40 @@ public class KShape {
     // Working variables
     private double[] norms;
     private double[] normsCentroids;
+    public record FitProgress(String phase, boolean starting, long completed, long total, String unit,
+                              int iteration, int maxIterations, int initialization, int cluster,
+                              int members, double inertia) {}
+    private int currentIteration;
+    private int currentInitialization;
+    private java.util.function.Consumer<FitProgress> metricsListener = event -> {};
+
+    /** Structured fitting operations; totals describe individual operations, not time remaining.
+     * Callbacks may execute on row workers; the consumer must be thread-safe.
+     */
+    public KShape setMetricsListener(java.util.function.Consumer<FitProgress> listener) {
+        this.metricsListener = java.util.Objects.requireNonNull(listener);
+        return this;
+    }
+
+    private void metric(String phase, boolean starting, long completed, long total,
+                        String unit, int cluster, int members) {
+        metricsListener.accept(new FitProgress(phase, starting, completed, total, unit,
+                currentIteration, maxIter, currentInitialization, cluster, members, inertia));
+    }
+
+    private java.util.function.Consumer<String> progressListener = message -> {};
+
+    /** Receive fitting milestones synchronously on the fitting thread.
+     * Listener exceptions propagate, allowing cooperative cancellation between kernels.
+     */
+    public KShape setProgressListener(java.util.function.Consumer<String> listener) {
+        this.progressListener = java.util.Objects.requireNonNull(listener);
+        return this;
+    }
+
+    private void progress(String message) {
+        progressListener.accept(message);
+    }
     
     /**
      * Constructor with default parameters
@@ -65,6 +101,17 @@ public class KShape {
      */
     public KShape(int nClusters, int maxIter, double tol, int nInit, 
                   boolean verbose, long randomState, Object init) {
+        this(nClusters, maxIter, tol, nInit, verbose, randomState, init, 1);
+    }
+
+    /**
+     * Full constructor with bounded parallel distance and alignment computation.
+     * @param parallelism maximum number of row workers; 1 executes sequentially
+     */
+    public KShape(int nClusters, int maxIter, double tol, int nInit,
+                  boolean verbose, long randomState, Object init, int parallelism) {
+        if (parallelism < 1) throw new IllegalArgumentException("parallelism must be positive");
+        this.parallelism = parallelism;
         this.nClusters = nClusters;
         this.maxIter = maxIter;
         this.tol = tol;
@@ -84,7 +131,7 @@ public class KShape {
     /**
      * Shape extraction step - finds optimal centroid for cluster k
      */
-    private RealMatrix shapeExtraction(RealMatrix[] X, int k) {
+    private RealMatrix shapeExtraction(RealMatrix[] X, int k, ParallelRows rows) {
         int sz = X[0].getRowDimension();
         
         // Extract data for cluster k
@@ -95,14 +142,18 @@ public class KShape {
             throw new EmptyClusterException("Cluster " + k + " is empty");
         }
         
+        metric("centroid_alignment", true, 0, clusterData.length, "series", k + 1, clusterData.length);
         // Compute y-shifted SBD vectors
         RealMatrix[] Xp = CrossCorrelation.yShiftedSbdVec(
             clusterCenters[k], 
             clusterData, 
             -1, // norm_ref = -1 (auto-compute)
-            clusterNorms
+            clusterNorms, rows,
+            done -> metric("centroid_alignment", false, done, clusterData.length, "series", k + 1, clusterData.length)
         );
         
+        metric("centroid_alignment", false, clusterData.length, clusterData.length, "series", k + 1, clusterData.length);
+        metric("centroid_decomposition", true, 0, 1, "kernels", k + 1, clusterData.length);
         // Xp Q centres each aligned series. (Xp Q)^T (Xp Q) equals
         // Q^T Xp^T Xp Q, without building Q or three dense matrix products.
         double[] centred = new double[Math.multiplyExact(clusterData.length, sz)];
@@ -121,6 +172,8 @@ public class KShape {
             eigenvector = NativeLinearAlgebra.leadingEigenvectors(covariance, sz, 1)[0];
         }
         RealMatrix muK = MatrixUtils.arrayToMatrix(eigenvector);
+        metric("centroid_decomposition", false, 1, 1, "kernels", k + 1, clusterData.length);
+        metric("centroid_sign", true, 0, clusterData.length, "series", k + 1, clusterData.length);
 
         // Choose sign based on distance minimization
         double distPlusMu = 0.0;
@@ -137,6 +190,7 @@ public class KShape {
             muK = muK.scalarMultiply(-1);
         }
         
+        metric("centroid_sign", false, clusterData.length, clusterData.length, "series", k + 1, clusterData.length);
         return muK;
     }
     
@@ -185,10 +239,12 @@ public class KShape {
     /**
      * Update all centroids
      */
-    private void updateCentroids(RealMatrix[] X) {
+    private void updateCentroids(RealMatrix[] X, ParallelRows rows) {
         for (int k = 0; k < nClusters; k++) {
-            RealMatrix newCentroid = shapeExtraction(X, k);
+            progress("Centroid " + (k + 1) + "/" + nClusters + ": shape extraction started");
+            RealMatrix newCentroid = shapeExtraction(X, k, rows);
             clusterCenters[k] = newCentroid;
+            progress("Centroid " + (k + 1) + "/" + nClusters + ": shape extraction completed");
         }
         
         // Normalize centroids
@@ -201,9 +257,10 @@ public class KShape {
     /**
      * Compute cross-distances between data and centroids
      */
-    private double[][] crossDists(RealMatrix[] X) {
+    private double[][] crossDists(RealMatrix[] X, ParallelRows rows) {
         double[][] ccDists = CrossCorrelation.cdistNormalizedCC(
-            X, clusterCenters, norms, normsCentroids, false);
+            X, clusterCenters, norms, normsCentroids, false, rows,
+            done -> metric("assignment", false, done, X.length, "series", 0, X.length));
         
         // Convert to distance (1 - correlation)
         for (int i = 0; i < ccDists.length; i++) {
@@ -218,8 +275,10 @@ public class KShape {
     /**
      * Assign samples to closest centroids
      */
-    private void assign(RealMatrix[] X) {
-        double[][] dists = crossDists(X);
+    private void assign(RealMatrix[] X, ParallelRows rows) {
+        metric("assignment", true, 0, X.length, "series", 0, X.length);
+        progress("Assigning " + X.length + " series to " + nClusters + " clusters");
+        double[][] dists = crossDists(X, rows);
         
         // Find closest centroid for each sample
         labels = new int[X.length];
@@ -232,12 +291,14 @@ public class KShape {
         
         // Compute inertia
         inertia = MatrixUtils.computeInertia(dists, labels);
+        metric("assignment", false, X.length, X.length, "series", 0, X.length);
+        progress("Assignment completed; inertia=" + inertia);
     }
     
     /**
      * Fit one initialization
      */
-    private void fitOneInit(RealMatrix[] X, long seed) {
+    private void fitOneInit(RealMatrix[] X, long seed, ParallelRows rows) {
         RandomGenerator rng = new Well19937c(seed);
         
         // Initialize centroids
@@ -258,26 +319,32 @@ public class KShape {
         }
         
         normsCentroids = MatrixUtils.computeNorms(clusterCenters);
-        assign(X);
+        assign(X, rows);
         
         double oldInertia = Double.POSITIVE_INFINITY;
         
         for (int iter = 0; iter < maxIter; iter++) {
+            currentIteration = iter + 1;
+            progress("Iteration " + (iter + 1) + "/" + maxIter + " started");
             RealMatrix[] oldClusterCenters = new RealMatrix[nClusters];
             for (int i = 0; i < nClusters; i++) {
                 oldClusterCenters[i] = MatrixUtils.copy(clusterCenters[i]);
             }
             
-            updateCentroids(X);
-            assign(X);
+            updateCentroids(X, rows);
+            assign(X, rows);
             
             if (verbose) {
                 System.out.printf("%.3f --> ", inertia);
             }
             
+            progress("Iteration " + (iter + 1) + "/" + maxIter + " completed; inertia=" + inertia);
             if (Math.abs(oldInertia - inertia) < tol || (oldInertia - inertia) < 0) {
+                progress("Stopping after iteration " + (iter + 1) + ": "
+                        + (inertia > oldInertia ? "inertia increased" : "converged")
+                        + "; restoring previous centroids");
                 clusterCenters = oldClusterCenters;
-                assign(X);
+                assign(X, rows);
                 break;
             }
             
@@ -297,6 +364,12 @@ public class KShape {
      * @return This fitted estimator
      */
     public KShape fit(RealMatrix[] X) {
+        try (var rows = new ParallelRows(parallelism)) {
+            return fit(X, rows);
+        }
+    }
+
+    private KShape fit(RealMatrix[] X, ParallelRows rows) {
         if (X == null || X.length == 0) {
             throw new IllegalArgumentException("Input cannot be null or empty");
         }
@@ -310,7 +383,11 @@ public class KShape {
             }
         }
         
+        currentIteration = 0; currentInitialization = 0;
+        metric("norms", true, 0, X.length, "series", 0, X.length);
+        progress("Computing norms for " + X.length + " series of length " + sz);
         norms = MatrixUtils.computeNorms(X);
+        metric("norms", false, X.length, X.length, "series", 0, X.length);
         
         fitted = false;
         int maxAttempts = init instanceof RealMatrix[] ? 1 : Math.max(nInit, 10);
@@ -331,7 +408,9 @@ public class KShape {
                     System.out.println("Init " + (nSuccessful + 1));
                 }
                 nAttempts++;
-                fitOneInit(X, randomState + nAttempts);
+                currentInitialization = nAttempts; currentIteration = 0;
+                progress("Initialization " + nAttempts + "/" + maxAttempts + " started");
+                fitOneInit(X, randomState + nAttempts, rows);
                 
                 if (inertia < minInertia) {
                     bestCentroids = new RealMatrix[nClusters];
@@ -343,6 +422,7 @@ public class KShape {
                 nSuccessful++;
                 
             } catch (EmptyClusterException e) {
+                progress("Initialization " + nAttempts + " rejected: " + e.getMessage());
                 if (verbose) {
                     System.out.println("Resumed because of empty cluster");
                 }
@@ -356,10 +436,11 @@ public class KShape {
             clusterCenters = bestCentroids;
             inertia = minInertia;
             normsCentroids = MatrixUtils.computeNorms(clusterCenters);
-            assign(X);
+            assign(X, rows);
         }
         
         fitted = true;
+        progress("Fit completed; inertia=" + inertia);
         return this;
     }
     
@@ -374,6 +455,12 @@ public class KShape {
      * Predict cluster labels for new data
      */
     public int[] predict(RealMatrix[] X) {
+        try (var rows = new ParallelRows(parallelism)) {
+            return predict(X, rows);
+        }
+    }
+
+    private int[] predict(RealMatrix[] X, ParallelRows rows) {
         if (!fitted) {
             throw new IllegalStateException("Model must be fitted before prediction");
         }
@@ -397,7 +484,7 @@ public class KShape {
         
         // Compute distances
         double[][] dists = CrossCorrelation.cdistNormalizedCC(
-            XNormalized, clusterCenters, inputNorms, normsCentroids, false);
+            XNormalized, clusterCenters, inputNorms, normsCentroids, false, rows);
         
         // Convert to distances (1 - correlation)
         for (int i = 0; i < dists.length; i++) {
@@ -448,6 +535,7 @@ public class KShape {
     public int[] getLabels() { return labels; }
     public double getInertia() { return inertia; }
     public int getNIter() { return nIter; }
+    public int getParallelism() { return parallelism; }
     public int getNClusters() { return nClusters; }
     public int getMaxIter() { return maxIter; }
     public double getTol() { return tol; }

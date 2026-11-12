@@ -58,6 +58,31 @@ SimEDaPE continues to use its Python numerical libraries.
 
 ## Uso Rápido
 
+### Parallel KShape
+
+Pass a positive worker count as the final constructor argument to parallelize
+cross-correlation distance rows and per-series centroid alignment during `fit`
+and distance rows during `predict`:
+
+```java
+KShape model = new KShape(3, 100, 1e-6, 1, false, 42L, "random", 4);
+model.fit(data);
+int[] labels = model.predict(data);
+```
+
+Existing constructors use one worker (sequential execution). `getParallelism()`
+returns the configured limit. A lazily created, bounded pool is reused throughout
+each call and closed on success or failure; no persistent pool needs closing by
+the caller. Row tasks use chunks rather than one submitted task per series.
+Iterations, initialization attempts, centroid updates across clusters, and
+floating-point reductions retain their sequential order. Concurrent calls on the
+same model instance are not supported.
+
+The worker limit applies to these outer row tasks. FFT and native BLAS libraries
+may have their own internal threading; their global settings are not changed.
+Benchmark representative data when choosing a worker count, especially for small
+datasets where task scheduling can cost more than it saves.
+
 ### KShape Clustering
 
 ```java
@@ -532,3 +557,20 @@ starting point, and benchmark other thread counts on the deployment hardware.
 The additional tests cover numerical residuals, normalization, offset/scale
 invariance and empty-cluster failure. Cross-language fixtures are in the parent
 `experiments/simedape-language-review` directory.
+
+### K-Shape fitting progress
+
+`KShape.setProgressListener(Consumer<String>)` reports fitting milestones:
+initialization, iteration start/end and inertia, centroid extraction and assignment.
+The listener executes synchronously on the fitting thread. Keep it lightweight
+(for example, enqueue messages for a UI or job driver); listener exceptions
+propagate, permitting cancellation between numerical steps. Native kernels do
+not emit intermediate progress and must return before the next callback.
+The listener is optional and does not change numerical results.
+
+`KShape.setMetricsListener(Consumer<KShape.FitProgress>)` provides structured
+operation counts and fitting context (iteration, initialization, cluster/member
+counts and inertia). Assignment and alignment emit batched completed-row counts;
+native decomposition reports boundaries only. Row callbacks may execute on row
+worker threads, so the consumer must be thread-safe. This callback does not
+change the fitting calculations.

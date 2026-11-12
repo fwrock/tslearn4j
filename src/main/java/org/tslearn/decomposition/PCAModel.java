@@ -16,6 +16,68 @@ public record PCAModel(double[] mean,double[][] components,double[] eigenvalues,
         for(int j=0;j<k;j++) {values[j]=Math.max(0,eig.values()[j])/Math.max(1,n-1);ratio[j]=total>0?Math.max(0,eig.values()[j])/total:Double.NaN;}
         return new PCAModel(mean,eig.vectors(),values,ratio,n);
     }
+    /** Exact covariance PCA for tall datasets. Memory is O(columns^2 + batch*columns),
+     * never rows*columns. Progress spans the mean and covariance passes (2*rows).
+     * Covariance eigendecomposition can differ numerically from SVD near zero eigenvalues.
+     */
+    public static PCAModel fitBatched(int rows,int columns,int count,int batchSize,
+            java.util.function.IntFunction<double[]> readRow,java.util.function.LongConsumer progress) {
+        if(rows<1 || columns<1 || count<1 || batchSize<1)throw new IllegalArgumentException("Invalid batched PCA shape");
+        int k=Math.min(count,Math.min(rows,columns));double[] mean=new double[columns];
+        for(int i=0;i<rows;i++) {
+            double[] row=readRow.apply(i);
+            if(row.length!=columns)throw new IllegalArgumentException("Ragged PCA dataset");
+            for(int j=0;j<columns;j++)mean[j]+=row[j]/rows;
+            if((i+1)%batchSize==0 || i+1==rows)progress.accept(i+1L);
+        }
+        double[] covariance=new double[Math.multiplyExact(columns,columns)];
+        int capacity=Math.min(rows,batchSize);double[] batch=new double[Math.multiplyExact(capacity,columns)];
+        for(int start=0;start<rows;start+=capacity) {
+            int n=Math.min(capacity,rows-start);
+            if(n!=capacity)batch=new double[Math.multiplyExact(n,columns)];
+            for(int i=0;i<n;i++) {
+                double[] row=readRow.apply(start+i);
+                if(row.length!=columns)throw new IllegalArgumentException("Ragged PCA dataset");
+                for(int j=0;j<columns;j++)batch[i*columns+j]=row[j]-mean[j];
+            }
+            NativeLinearAlgebra.addGram(batch,n,columns,covariance);
+            progress.accept(rows+(long)start+n);
+        }
+        double total=0;for(int j=0;j<columns;j++)total+=covariance[j*columns+j];
+        var eig=NativeLinearAlgebra.eigenSystem(covariance,columns,k);
+        double[] values=new double[k],ratio=new double[k];
+        for(int component=0;component<k;component++) {
+            values[component]=Math.max(0,eig.values()[component])/Math.max(1,rows-1);
+            ratio[component]=total>0?Math.max(0,eig.values()[component])/total:Double.NaN;
+            double[] v=eig.vectors()[component];int largest=0;
+            for(int j=1;j<columns;j++)if(Math.abs(v[j])>Math.abs(v[largest]))largest=j;
+            if(v[largest]<0)for(int j=0;j<columns;j++)v[j]=-v[j];
+        }
+        return new PCAModel(mean,eig.vectors(),values,ratio,rows);
+    }
+    /** Select the smallest spectral prefix reaching the requested variance fraction. */
+    private static PCAModel retainVariance(PCAModel full,double target) {
+        if(!Double.isFinite(target) || target<=0 || target>1)throw new IllegalArgumentException("PCA variance target must be in (0,1]");
+        double total=0;for(double value:full.eigenvalues)total+=Math.max(0,value);
+        int count=1;
+        if(total>0) {
+            double retained=0;count=0;
+            do {retained+=Math.max(0,full.eigenvalues[count]);count++;}
+            while(count<full.eigenvalues.length && retained<target*total);
+        }
+        return new PCAModel(full.mean,java.util.Arrays.copyOf(full.components,count),
+                java.util.Arrays.copyOf(full.eigenvalues,count),java.util.Arrays.copyOf(full.varianceRatio,count),full.size);
+    }
+    public static PCAModel fitVariance(double[][] data,double target) {
+        if(!Double.isFinite(target) || target<=0 || target>1)throw new IllegalArgumentException("PCA variance target must be in (0,1]");
+        if(data.length==0 || data[0].length==0)throw new IllegalArgumentException("Invalid PCA dataset");
+        return retainVariance(fit(data,Math.min(data.length,data[0].length)),target);
+    }
+    public static PCAModel fitBatchedVariance(int rows,int columns,double target,int batchSize,
+            java.util.function.IntFunction<double[]> readRow,java.util.function.LongConsumer progress) {
+        if(!Double.isFinite(target) || target<=0 || target>1)throw new IllegalArgumentException("PCA variance target must be in (0,1]");
+        return retainVariance(fitBatched(rows,columns,Math.min(rows,columns),batchSize,readRow,progress),target);
+    }
     public double[] weights(double[] observed,boolean stretch,String interpolation) {
         double[] x=stretch?TimeSeriesResampler.resample(observed,mean.length,interpolation):observed;
         if(x.length>mean.length)throw new IllegalArgumentException("Observation exceeds trained horizon");

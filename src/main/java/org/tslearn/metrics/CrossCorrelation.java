@@ -4,6 +4,7 @@ import org.apache.commons.math3.linear.RealMatrix;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.tslearn.utils.MatrixUtils;
+import org.tslearn.utils.ParallelRows;
 
 /**
  * Cross-correlation and distance metrics for time series
@@ -26,6 +27,24 @@ public class CrossCorrelation {
                                              double[] norms1, double[] norms2, 
                                              boolean selfSimilarity) {
         
+        try (var rows = new ParallelRows(1)) {
+            return cdistNormalizedCC(X1, X2, norms1, norms2, selfSimilarity, rows);
+        }
+    }
+
+    /** Compute correlation rows using a caller-owned, reusable executor. */
+    public static double[][] cdistNormalizedCC(RealMatrix[] X1, RealMatrix[] X2,
+                                             double[] norms1, double[] norms2,
+                                             boolean selfSimilarity, ParallelRows rows) {
+        return cdistNormalizedCC(X1, X2, norms1, norms2, selfSimilarity, rows, null);
+    }
+
+    /** Optional completed-row callbacks, batched to avoid per-distance telemetry overhead. */
+    public static double[][] cdistNormalizedCC(RealMatrix[] X1, RealMatrix[] X2,
+                                             double[] norms1, double[] norms2,
+                                             boolean selfSimilarity, ParallelRows rows,
+                                             java.util.function.LongConsumer progress) {
+        var completed = new java.util.concurrent.atomic.AtomicInteger();
         int n1 = X1.length;
         int n2 = X2.length;
         
@@ -36,14 +55,14 @@ public class CrossCorrelation {
         
         double[][] distances = new double[n1][n2];
         
-        for (int i = 0; i < n1; i++) {
+        rows.forEach(n1, i -> {
+            double[] ts1 = MatrixUtils.matrixToArray(X1[i]);
             for (int j = 0; j < n2; j++) {
                 if (selfSimilarity && i == j) {
                     distances[i][j] = 1.0;
                     continue;
                 }
                 
-                double[] ts1 = MatrixUtils.matrixToArray(X1[i]);
                 double[] ts2 = MatrixUtils.matrixToArray(X2[j]);
                 
                 double norm1 = norms1[i];
@@ -52,7 +71,11 @@ public class CrossCorrelation {
                 double maxCorr = normalizedCrossCorrelation(ts1, ts2, norm1, norm2);
                 distances[i][j] = maxCorr;
             }
-        }
+            if (progress != null) {
+                int done = completed.incrementAndGet();
+                if (done % 1024 == 0 || done == n1) progress.accept(done);
+            }
+        });
         
         return distances;
     }
@@ -102,6 +125,22 @@ public class CrossCorrelation {
     public static RealMatrix[] yShiftedSbdVec(RealMatrix centroid, RealMatrix[] dataset, 
                                             double normRef, double[] normsDataset) {
         
+        try (var rows = new ParallelRows(1)) {
+            return yShiftedSbdVec(centroid, dataset, normRef, normsDataset, rows);
+        }
+    }
+
+    /** Align independent series using a caller-owned, reusable executor. */
+    public static RealMatrix[] yShiftedSbdVec(RealMatrix centroid, RealMatrix[] dataset,
+                                            double normRef, double[] normsDataset, ParallelRows rows) {
+        return yShiftedSbdVec(centroid, dataset, normRef, normsDataset, rows, null);
+    }
+
+    /** Optional batched row progress during alignment; callbacks may run on row workers. */
+    public static RealMatrix[] yShiftedSbdVec(RealMatrix centroid, RealMatrix[] dataset,
+                                            double normRef, double[] normsDataset, ParallelRows rows,
+                                            java.util.function.LongConsumer progress) {
+        var completed = new java.util.concurrent.atomic.AtomicInteger();
         int nTs = dataset.length;
         int sz = dataset[0].getRowDimension();
         int d = dataset[0].getColumnDimension();
@@ -114,7 +153,7 @@ public class CrossCorrelation {
         double[] centroidArray = MatrixUtils.matrixToArray(centroid);
         double centroidNorm = MatrixUtils.norm(centroid);
         
-        for (int i = 0; i < nTs; i++) {
+        rows.forEach(nTs, i -> {
             double[] ts = MatrixUtils.matrixToArray(dataset[i]);
             double normTs = normsDataset[i];
             
@@ -126,7 +165,11 @@ public class CrossCorrelation {
             
             // Convert back to matrix
             result[i] = MatrixUtils.arrayToMatrix(shifted);
-        }
+            if (progress != null) {
+                int done = completed.incrementAndGet();
+                if (done % 1024 == 0 || done == nTs) progress.accept(done);
+            }
+        });
         
         return result;
     }
