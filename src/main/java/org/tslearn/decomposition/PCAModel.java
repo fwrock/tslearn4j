@@ -5,10 +5,13 @@ import org.tslearn.preprocessing.TimeSeriesResampler;
 
 /** Portable double-precision PCA; no framework objects or Python pickle required. */
 public record PCAModel(double[] mean,double[][] components,double[] eigenvalues,double[] varianceRatio,int size) {
-    public static PCAModel fit(double[][] data,int count) {
+    public static PCAModel fit(double[][] data,int count) { return fitAbout(data,count,null); }
+    /** Experimental fixed-origin decomposition: do not re-centre residuals around their mean. */
+    public static PCAModel fitAbout(double[][] data,int count,double[] origin) {
         if(data.length==0 || data[0].length==0 || count<1)throw new IllegalArgumentException("Invalid PCA dataset");
         int n=data.length,t=data[0].length,k=Math.min(count,Math.min(n,t));double[] mean=new double[t];
         for(double[] row:data) {if(row.length!=t)throw new IllegalArgumentException("Ragged PCA dataset");for(int j=0;j<t;j++)mean[j]+=row[j]/n;}
+        if(origin!=null)mean=checkedOrigin(origin,t);
         double[] centred=new double[Math.multiplyExact(n,t)];
         for(int i=0;i<n;i++)for(int j=0;j<t;j++)centred[i*t+j]=data[i][j]-mean[j];
         double total=0;for(double value:centred)total+=value*value;
@@ -22,6 +25,10 @@ public record PCAModel(double[] mean,double[][] components,double[] eigenvalues,
      */
     public static PCAModel fitBatched(int rows,int columns,int count,int batchSize,
             java.util.function.IntFunction<double[]> readRow,java.util.function.LongConsumer progress) {
+        return fitBatchedAbout(rows,columns,count,batchSize,readRow,progress,null);
+    }
+    public static PCAModel fitBatchedAbout(int rows,int columns,int count,int batchSize,
+            java.util.function.IntFunction<double[]> readRow,java.util.function.LongConsumer progress,double[] origin) {
         if(rows<1 || columns<1 || count<1 || batchSize<1)throw new IllegalArgumentException("Invalid batched PCA shape");
         int k=Math.min(count,Math.min(rows,columns));double[] mean=new double[columns];
         for(int i=0;i<rows;i++) {
@@ -30,6 +37,7 @@ public record PCAModel(double[] mean,double[][] components,double[] eigenvalues,
             for(int j=0;j<columns;j++)mean[j]+=row[j]/rows;
             if((i+1)%batchSize==0 || i+1==rows)progress.accept(i+1L);
         }
+        if(origin!=null)mean=checkedOrigin(origin,columns);
         double[] covariance=new double[Math.multiplyExact(columns,columns)];
         int capacity=Math.min(rows,batchSize);double[] batch=new double[Math.multiplyExact(capacity,columns)];
         for(int start=0;start<rows;start+=capacity) {
@@ -77,6 +85,21 @@ public record PCAModel(double[] mean,double[][] components,double[] eigenvalues,
             java.util.function.IntFunction<double[]> readRow,java.util.function.LongConsumer progress) {
         if(!Double.isFinite(target) || target<=0 || target>1)throw new IllegalArgumentException("PCA variance target must be in (0,1]");
         return retainVariance(fitBatched(rows,columns,Math.min(rows,columns),batchSize,readRow,progress),target);
+    }
+    private static double[] checkedOrigin(double[] origin,int columns) {
+        if(origin.length!=columns)throw new IllegalArgumentException("PCA origin length mismatch");
+        for(double value:origin)if(!Double.isFinite(value))throw new IllegalArgumentException("PCA origin must be finite");
+        return origin.clone();
+    }
+    public static PCAModel fitAboutVariance(double[][] data,double target,double[] origin) {
+        if(!Double.isFinite(target) || target<=0 || target>1)throw new IllegalArgumentException("PCA variance target must be in (0,1]");
+        if(data.length==0 || data[0].length==0)throw new IllegalArgumentException("Invalid PCA dataset");
+        return retainVariance(fitAbout(data,Math.min(data.length,data[0].length),origin),target);
+    }
+    public static PCAModel fitBatchedAboutVariance(int rows,int columns,double target,int batchSize,
+            java.util.function.IntFunction<double[]> readRow,java.util.function.LongConsumer progress,double[] origin) {
+        if(!Double.isFinite(target) || target<=0 || target>1)throw new IllegalArgumentException("PCA variance target must be in (0,1]");
+        return retainVariance(fitBatchedAbout(rows,columns,Math.min(rows,columns),batchSize,readRow,progress,origin),target);
     }
     public double[] weights(double[] observed,boolean stretch,String interpolation) {
         double[] x=stretch?TimeSeriesResampler.resample(observed,mean.length,interpolation):observed;
